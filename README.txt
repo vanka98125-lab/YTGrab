@@ -14,7 +14,7 @@ YTGrab — VST3 для FL Studio (Windows 64-bit)
 - deno.exe    https://github.com/denoland/deno/releases
 
 3. FL STUDIO
-Options → Manage plugins → Find installed plugins. Добавьте YTGrab в Channel Rack,
+Options → Manage plugins → Find installed plugins. Добавьте YTGrab в свободный слот микшера,
 вставьте ссылку, нажмите «Скачать», затем перетащите волну в Playlist.
 
 MP3 сохраняются в «Музыка\YTGrab».
