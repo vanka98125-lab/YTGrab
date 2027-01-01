@@ -15,20 +15,21 @@ struct Proc : AudioProcessor, private Thread {
     { formats.registerBasicFormats(); loadHistory(); }
     ~Proc() override { stopThread(5000); transport.setSource(nullptr); }
 
-    struct Track { File f; int bpm = 0; String key; int secs = 0; };
+    struct Track { File f; int bpm = 0; String key; int secs = 0; int hz = 0; };
+    std::atomic<int> width { 544 };
     Array<Track> history; std::atomic<bool> useCookies { false };
     Array<Track> getHistory() { const ScopedLock l(lock); return history; }
     Track current() { const ScopedLock l(lock); for (auto& t : history) if (t.f == file) return t; return {}; }
     static File db() { return music().getChildFile("history.txt"); }
     void save() {
         String s;
-        for (auto& t : history) s << t.f.getFullPathName() << "\t" << t.bpm << "\t" << t.key << "\t" << t.secs << "\n";
+        for (auto& t : history) s << t.f.getFullPathName() << "\t" << t.bpm << "\t" << t.key << "\t" << t.secs << "\t" << t.hz << "\n";
         db().replaceWithText(s, false, false, "\n");
     }
     void loadHistory() {
         for (auto& line : StringArray::fromLines(db().loadFileAsString())) {
             auto c = StringArray::fromTokens(line, "\t", "");
-            if (c.size() == 4 && File(c[0]).existsAsFile()) history.add({ File(c[0]), c[1].getIntValue(), c[2], c[3].getIntValue() });
+            if (c.size() >= 4 && File(c[0]).existsAsFile()) history.add({ File(c[0]), c[1].getIntValue(), c[2], c[3].getIntValue(), c.size() > 4 ? c[4].getIntValue() : 0 });
         }
     }
     void scaleBpm(double k) {
@@ -60,15 +61,24 @@ struct Proc : AudioProcessor, private Thread {
             }
             if (s > best) { best = s; t.bpm = bpm; }
         }
-        // тональность: хромаграмма и профили Крумхансла
-        double chroma[12] {};
-        for (int start = 0; start + 32768 <= n && ! threadShouldExit(); start += 32768)
-            for (int note = 48; note < 84; ++note) {
-                const double c = 2 * std::cos(MathConstants<double>::twoPi * 440 * std::pow(2.0, (note - 69) / 12.0) * 4 / sr);
-                double a = 0, d = 0;
-                for (int i = 0; i < 32768; i += 4) { const double v = x[start + i] + c * a - d; d = a; a = v; }
-                chroma[note % 12] += std::sqrt(jmax(0.0, a * a + d * d - c * a * d));
+        // строй и тональность: ищем сдвиг в центах с самой сильной энергией нот
+        double chroma[12] {}, bestSum = -1;
+        for (int cents = -48; cents <= 48 && ! threadShouldExit(); cents += 4) {
+            double now[12] {}, sum = 0;
+            for (int start = 0; start + 32768 <= n && ! threadShouldExit(); start += 32768)
+                for (int note = 48; note < 84; ++note) {
+                    const double hz = 440 * std::pow(2.0, (note - 69 + cents / 100.0) / 12.0);
+                    const double c = 2 * std::cos(MathConstants<double>::twoPi * hz * 4 / sr);
+                    double a = 0, d = 0;
+                    for (int i = 0; i < 32768; i += 4) { const double v = x[start + i] + c * a - d; d = a; a = v; }
+                    const double mag = std::sqrt(jmax(0.0, a * a + d * d - c * a * d));
+                    now[note % 12] += mag; sum += mag;
+                }
+            if (sum > bestSum) {
+                bestSum = sum; std::copy(now, now + 12, chroma);
+                t.hz = std::abs(cents) <= 4 ? 440 : roundToInt(440 * std::pow(2.0, cents / 1200.0));
             }
+        }
         const double prof[2][12] { { 6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88 },
                                    { 6.33,2.68,3.52,5.38,2.6,3.53,2.54,4.75,3.98,2.69,3.34,3.17 } };
         const char* notes[] { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" };
@@ -189,14 +199,29 @@ struct Proc : AudioProcessor, private Thread {
 };
 
 const Colour bg(0xff0a0a0b), card(0xff141416), silver(0xff96979c), white(0xffececee), grey(0xff77787e), violet(0xffa58cff);
-struct Editor : AudioProcessorEditor, private Timer {
+struct Depth : LookAndFeel_V4 {
+    void drawButtonBackground(Graphics& g, Button& b, const Colour&, bool over, bool down) override {
+        const bool knob = b.getComponentID() == "knob";
+        auto r = b.getLocalBounds().toFloat().reduced(knob ? 7.0f : 3.0f);
+        Path path;
+        if (knob) path.addEllipse(r); else path.addRoundedRectangle(r, 9.0f);
+        DropShadow(Colours::black.withAlpha(0.7f), down ? 3 : 7, { 0, down ? 1 : 3 }).drawForPath(g, path);
+        const Colour top(over ? 0xff4a4a55 : 0xff36363e), bottom(0xff101012);
+        g.setGradientFill(ColourGradient(down ? bottom : top, 0, r.getY(), down ? top : bottom, 0, r.getBottom(), false));
+        g.fillPath(path);
+        g.setColour(Colours::white.withAlpha(0.22f)); g.strokePath(path, PathStrokeType(1.0f));
+    }
+    Font getTextButtonFont(TextButton& b, int h) override { return Font(FontOptions(b.getComponentID() == "knob" ? 30.0f : jmin(15.0f, h * 0.6f))); }
+};
+struct Editor : Component, private Timer {
+    Depth depth;
     Proc& p;
     TextEditor link; TextButton get, cookies, folder, play, half, twice;
     AudioThumbnailCache cache { 2 }; AudioThumbnail thumb;
     File shown;
     const Rectangle<int> wave { 200, 260, 416, 220 };
 
-    Editor(Proc& pr) : AudioProcessorEditor(pr), p(pr), thumb(256, pr.formats, cache) {
+    Editor(Proc& pr) : p(pr), thumb(256, pr.formats, cache) {
         link.setTextToShowWhenEmpty("https://youtube.com/watch?v=...", grey);
         link.setFont(FontOptions(16.0f)); link.setIndents(14, 14);
         link.setColour(TextEditor::backgroundColourId, bg);
@@ -221,8 +246,10 @@ struct Editor : AudioProcessorEditor, private Timer {
             addAndMakeVisible(b);
         }
         addAndMakeVisible(link);
+        setLookAndFeel(&depth);
         setSize(640, 740); startTimerHz(20);
     }
+    ~Editor() override { setLookAndFeel(nullptr); }
     void timerCallback() override {
         const auto f = p.getFile();
         if (f != shown) { shown = f; thumb.setSource(new FileInputSource(f)); }
@@ -231,36 +258,60 @@ struct Editor : AudioProcessorEditor, private Timer {
         play.setButtonText(ru(p.transport.isPlaying() ? "Пауза" : "Слушать"));
         repaint();
     }
-    void box(Graphics& g, Rectangle<int> r, Colour c) { g.setColour(c); g.fillRoundedRectangle(r.toFloat(), 16.0f); }
+    static String time(int s) { return String(s / 60) + ":" + String(s % 60).paddedLeft('0', 2); }
+    static String pretty(const String& k) {
+        if (k.isEmpty()) return "-";
+        return k.endsWithChar('m') ? k.dropLastCharacters(1) + " minor" : k + " major";
+    }
+    void box(Graphics& g, Rectangle<int> r, Colour c) {
+        const auto f = r.toFloat();
+        Path path; path.addRoundedRectangle(f, 16.0f);
+        DropShadow(Colours::black.withAlpha(0.8f), 18, { 0, 8 }).drawForPath(g, path);
+        g.setGradientFill(ColourGradient(c.brighter(0.12f), f.getX(), f.getY(), c.darker(0.25f), f.getX(), f.getBottom(), false));
+        g.fillPath(path);
+        g.setGradientFill(ColourGradient(Colours::white.withAlpha(0.28f), f.getX(), f.getY(), Colours::white.withAlpha(0.02f), f.getX(), f.getBottom(), false));
+        g.strokePath(path, PathStrokeType(1.2f));
+    }
+    void glow(Graphics& g, Point<float> c, float radius, Colour colour) {
+        g.setGradientFill(ColourGradient(colour, c.x, c.y, colour.withAlpha(0.0f), c.x + radius, c.y, true));
+        g.fillEllipse(c.x - radius, c.y - radius, radius * 2, radius * 2);
+    }
     void text(Graphics& g, const String& s, Rectangle<int> r, float size, Colour c, Justification j = Justification::centredLeft) {
         g.setColour(c); g.setFont(FontOptions(size)); g.drawText(s, r, j);
     }
-    static String time(int s) { return String(s / 60) + ":" + String(s % 60).paddedLeft('0', 2); }
     void paint(Graphics& g) override {
         g.fillAll(bg);
+        glow(g, { 120.0f, 0.0f }, 420.0f, violet.withAlpha(0.16f));
         text(g, "ytgrab", { 24, 14, 250, 40 }, 36.0f, white);
-        text(g, ru("youtube → fl playlist"), { 24, 54, 250, 22 }, 15.0f, grey);
+        text(g, ru("youtube → fl mixer"), { 24, 54, 250, 22 }, 15.0f, grey);
+        glow(g, { 494.0f, 46.0f }, 16.0f, p.busy ? Colours::orange : Colours::limegreen);
         String dots = p.busy ? String::repeatedString(".", (int) (Time::getMillisecondCounter() / 400 % 4)) : String();
         box(g, { 24, 90, 592, 150 }, silver);
+        g.setColour(Colours::white.withAlpha(0.07f));
+        for (int y = 98; y < 234; y += 3) g.drawHorizontalLine(y, 34.0f, 606.0f);
         text(g, ru("ССЫЛКА"), { 44, 100, 200, 22 }, 14.0f, bg);
         g.setColour(bg); g.setFont(FontOptions(13.0f));
         g.drawFittedText(p.getStatus() + dots, 44, 180, 340, 52, Justification::centredLeft, 3);
         const auto t = p.current();
-        const String names[] { "BPM", ru("ТОНАЛЬНОСТЬ"), ru("ДЛИНА") };
-        const String vals[] { t.bpm ? String(t.bpm) : String("-"), t.key.isEmpty() ? String("-") : t.key, time(t.secs) };
-        for (int i = 0; i < 3; ++i) {
-            const int y = 260 + i * 76;
-            box(g, { 24, y, 164, 68 }, card);
-            text(g, names[i], { 36, y + 6, 140, 18 }, 12.0f, grey);
-            text(g, vals[i], { 36, y + 24, 140, 40 }, 34.0f, white);
+        const String names[] { "BPM", ru("ТОНАЛЬНОСТЬ"), ru("СТРОЙ, A4"), ru("ДЛИНА") };
+        const String vals[] { t.bpm ? String(t.bpm) : String("-"), pretty(t.key), t.hz ? String(t.hz) + ru(" Гц") : String("-"), time(t.secs) };
+        for (int i = 0; i < 4; ++i) {
+            const int y = 260 + i * 56;
+            box(g, { 24, y, 164, 50 }, card);
+            text(g, names[i], { 36, y + 4, 140, 16 }, 11.0f, grey);
+            text(g, vals[i], { 36, y + 19, 140, 30 }, 26.0f, i == 2 && t.hz && t.hz != 440 ? Colours::orange : white);
         }
         box(g, wave, card);
         text(g, shown.getFileNameWithoutExtension(), { 216, 270, 384, 24 }, 15.0f, white);
         const double len = thumb.getTotalLength();
         if (len > 0) {
             auto a = wave.reduced(14).withTrimmedTop(30).withTrimmedBottom(28);
-            g.setColour(silver); thumb.drawChannels(g, a, 0, len, 1.0f);
-            g.setColour(violet); g.fillRect(a.getX() + (int) (a.getWidth() * p.transport.getCurrentPosition() / len), a.getY(), 2, a.getHeight());
+            glow(g, a.getCentre().toFloat(), 150.0f, violet.withAlpha(0.18f));
+            g.setGradientFill(ColourGradient(white, 0.0f, (float) a.getY(), violet, 0.0f, (float) a.getCentreY(), false));
+            thumb.drawChannels(g, a, 0, len, 1.0f);
+            const int px = a.getX() + (int) (a.getWidth() * p.transport.getCurrentPosition() / len);
+            g.setColour(violet.withAlpha(0.3f)); g.fillRect(px - 3, a.getY(), 8, a.getHeight());
+            g.setColour(white); g.fillRect(px, a.getY(), 2, a.getHeight());
             box(g, { 440, 438, 164, 32 }, white);
             text(g, ru("Тяни в плейлист"), { 440, 438, 164, 32 }, 14.0f, bg, Justification::centred);
         }
@@ -270,11 +321,12 @@ struct Editor : AudioProcessorEditor, private Timer {
         for (int i = 0; i < jmin(4, h.size()); ++i) {
             const auto& r = h.getReference(i);
             const int y = 540 + i * 45;
+            if (r.f == shown) glow(g, { 47.0f, y + 22.0f }, 14.0f, violet);
             g.setColour(r.f == shown ? violet : grey.withAlpha(0.3f)); g.fillEllipse(42.0f, y + 17.0f, 10.0f, 10.0f);
-            text(g, r.f.getFileNameWithoutExtension(), { 66, y, 390, 26 }, 15.0f, white);
+            text(g, r.f.getFileNameWithoutExtension(), { 66, y, 360, 26 }, 15.0f, white);
             text(g, time(r.secs), { 66, y + 24, 100, 18 }, 12.0f, grey);
-            text(g, String(r.bpm), { 464, y + 8, 60, 28 }, 14.0f, white, Justification::centred);
-            text(g, r.key, { 536, y + 8, 60, 28 }, 14.0f, white, Justification::centred);
+            text(g, String(r.bpm), { 434, y + 8, 60, 28 }, 14.0f, white, Justification::centred);
+            text(g, pretty(r.key), { 500, y + 8, 100, 28 }, 14.0f, white, Justification::centred);
         }
     }
     void resized() override {
@@ -282,7 +334,7 @@ struct Editor : AudioProcessorEditor, private Timer {
         link.setBounds(44, 124, 450, 50);
         get.setBounds(522, 118, 76, 76);
         cookies.setBounds(390, 192, 104, 28);
-        half.setBounds(116, 288, 30, 26); twice.setBounds(150, 288, 30, 26);
+        half.setBounds(122, 280, 28, 24); twice.setBounds(154, 280, 28, 24);
         play.setBounds(214, 438, 100, 32);
     }
     File rowAt(Point<int> pt) {
@@ -301,5 +353,20 @@ struct Editor : AudioProcessorEditor, private Timer {
             DragAndDropContainer::performExternalDragDropOfFiles({ f.getFullPathName() }, false, this);
     }
 };
-AudioProcessorEditor* Proc::createEditor() { return new Editor(*this); }
+struct Window : AudioProcessorEditor {
+    Proc& p; Editor inner;
+    Window(Proc& pr) : AudioProcessorEditor(pr), p(pr), inner(pr) {
+        addAndMakeVisible(inner);
+        const int w = p.width;
+        setResizable(true, true);
+        setResizeLimits(448, 518, 1280, 1480);
+        getConstrainer()->setFixedAspectRatio(640.0 / 740.0);
+        setSize(w, roundToInt(w * 740.0 / 640.0));
+    }
+    void resized() override {
+        inner.setTransform(AffineTransform::scale(getWidth() / 640.0f));
+        p.width = getWidth();
+    }
+};
+AudioProcessorEditor* Proc::createEditor() { return new Window(*this); }
 AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new Proc(); }
